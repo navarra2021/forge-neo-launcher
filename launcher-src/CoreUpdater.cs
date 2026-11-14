@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -164,6 +165,12 @@ namespace ForgeNeoLauncher
             var (cch, _, ech) = await Task.Run(() => GitRunner.Run("checkout -f FETCH_HEAD -- .", Root, 300000));
             if (cch != 0) return (false, "写入更新失败：" + GitRunner.CleanErr(ech));
 
+            // ⚠ checkout -f **只覆盖、不删除** ⇒ 上游删掉的文件会以旧版本一直留着，
+            //   严重时会把新版本顶掉（2026-11-14 的 gguf 事故：残留的 __init__.py 让本地目录
+            //   重新变成"真包"，抢在 pip 的 gguf 前面，启动报 ImportError）。
+            //   这里补一道精确清理，判据见 PruneStaleFiles。
+            int pruned = await Task.Run(() => PruneStaleFiles());
+
             // 对齐本地分支与 HEAD，便于下次检测（检测用的是 rev-parse HEAD）
             await Task.Run(() => GitRunner.Run($"update-ref refs/heads/{BranchName} FETCH_HEAD", Root, 30000));
             await Task.Run(() => GitRunner.Run($"symbolic-ref HEAD refs/heads/{BranchName}", Root, 30000));
@@ -171,7 +178,162 @@ namespace ForgeNeoLauncher
 
             var (ch, oh, _) = await Task.Run(() => GitRunner.Run("rev-parse HEAD", Root, 15000));
             string sha = ch == 0 ? GitRunner.ShortSha(oh.Trim()) : "";
-            return (true, "内核已更新到 " + (string.IsNullOrEmpty(sha) ? BranchName : sha));
+
+            // 清理结果要如实说：-1 是「没执行」，不是「删了 0 个」——静默会让人以为已经处理过
+            string note = pruned > 0
+                ? $"，并清理了 {pruned} 个上游已删除的文件"
+                : (pruned < 0 ? "，残留清理已跳过（读不到上游文件表）" : "");
+            return (true, "内核已更新到 " + (string.IsNullOrEmpty(sha) ? BranchName : sha) + note);
+        }
+
+        /// <summary>包根那份「本包发过哪些文件」的清单名（由 <c>pack.ps1</c> 生成）</summary>
+        public const string ManifestName = "forge_files.txt";
+
+        /// <summary>
+        /// 删除「上游已删除、本地仍残留」的文件，返回删除个数。
+        ///
+        /// <para>判据是 <c>(清单 ∪ 旧上游树) − 新上游树</c>：</para>
+        /// <list type="bullet">
+        /// <item>清单 = 本包发过的文件（首次更新时还没有旧树，只能靠它）；</item>
+        /// <item>旧树 = 上一次更新到的上游内容（老包没有清单时的兜底）；</item>
+        /// <item>新树 = 这次 fetch 到的内容，减掉它 = 上游现在不要了。</item>
+        /// </list>
+        ///
+        /// <para>⚠ 为什么不是「本地有、新树没有就删」：那样会把用户自己放的文件一起清掉
+        /// （模型、`config.json`、插件、启动器 exe、文档……全都不在任何上限里）。
+        /// 必须先证明「这个路径是我们发出去的」才允许删。</para>
+        ///
+        /// <para>返回 <c>-1</c> 表示<b>没有执行</b>（读不到上游文件表），与「删了 0 个」区分开。</para>
+        /// </summary>
+        private static int PruneStaleFiles()
+        {
+            var (cn, newTreeOut, _) = GitRunner.Run("ls-tree -r --name-only FETCH_HEAD", Root, 60000);
+            if (cn != 0) return -1;
+
+            var newTree = SplitLines(newTreeOut);
+            // ⚠ 空树只可能是「读失败」—— 绝不能在此时把所有候选当成"上游删光了"全删掉
+            if (newTree.Count == 0) return -1;
+
+            var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // ① 打包清单（v0.39 起的包才有）
+            try
+            {
+                string mf = Path.Combine(Root, ManifestName);
+                if (File.Exists(mf))
+                {
+                    foreach (var line in File.ReadAllLines(mf)) AddRel(candidates, line);
+                }
+            }
+            catch { /* 清单读不了就只靠旧树兜底，不中断更新 */ }
+
+            // ② 旧上游树（老包没有清单时唯一的依据）
+            var (co, oldTreeOut, _) = GitRunner.Run("ls-tree -r --name-only HEAD", Root, 60000);
+            if (co == 0)
+            {
+                foreach (var rel in SplitLines(oldTreeOut)) candidates.Add(rel);
+            }
+
+            return PruneByLists(Root, candidates, newTree);
+        }
+
+        /// <summary>
+        /// <see cref="PruneStaleFiles"/> 的纯逻辑部分（不碰 git、不联网，便于测试）。
+        /// </summary>
+        /// <param name="root">安装根目录</param>
+        /// <param name="candidates">「我们发过 / 上次上游有」的路径并集</param>
+        /// <param name="keep">上游新树里仍存在的文件</param>
+        /// <returns>实际删除个数；<paramref name="keep"/> 为空时返回 -1（一条都不删）</returns>
+        public static int PruneByLists(string root, IEnumerable<string> candidates, IEnumerable<string> keep)
+        {
+            if (string.IsNullOrEmpty(root)) return -1;
+
+            var live = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (keep != null)
+            {
+                foreach (var k in keep)
+                {
+                    string s = Norm(k);
+                    if (s.Length > 0) live.Add(s);
+                }
+            }
+            if (live.Count == 0) return -1;
+
+            if (candidates == null) return 0;
+
+            int n = 0;
+            foreach (var c in candidates)
+            {
+                string rel = Norm(c);
+                if (rel.Length == 0) continue;
+                if (rel.StartsWith("#", StringComparison.Ordinal)) continue; // 清单头注释
+                if (live.Contains(rel)) continue;                       // 上游还有，不动
+                if (rel.EndsWith(".gitkeep", StringComparison.OrdinalIgnoreCase)) continue; // 骨架占位，不是上游内容
+                if (!TryResolve(root, rel, out string full)) continue;  // 越界/可疑路径一律不碰
+                try
+                {
+                    if (File.Exists(full)) { File.Delete(full); n++; }
+                }
+                catch { /* 单个删不掉（占用 / 权限）不该拖垮整次更新 */ }
+            }
+            return n;
+        }
+
+        /// <summary>清单里的一行 → 归一化路径并收进集合（跳过空行与 <c>#</c> 注释）</summary>
+        private static void AddRel(HashSet<string> set, string line)
+        {
+            string s = Norm(line);
+            if (s.Length == 0) return;
+            if (s.StartsWith("#", StringComparison.Ordinal)) return;
+            set.Add(s);
+        }
+
+        /// <summary>统一成「正斜杠 + 无首尾空白」；顺手剥掉 BOM（PS 5.1 的 UTF8 会写）</summary>
+        private static string Norm(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Trim().TrimStart('\uFEFF').Replace('\\', '/').Trim();
+        }
+
+        private static List<string> SplitLines(string text)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrEmpty(text)) return list;
+            foreach (var line in text.Split('\n'))
+            {
+                string s = Norm(line);
+                if (s.Length > 0) list.Add(s);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 把清单里的相对路径落到 <paramref name="root"/> 之下；越界的一律拒绝。
+        ///
+        /// <para>⚠ 清单是<b>随包发出去</b>的文件，在别人机器上是可以被改的。这里不能假定它可信：
+        /// <c>..</c> / 绝对路径 / 盘符 / 解析后跑到根外，全部当作"不认"——宁可少删一个文件，
+        /// 也不能让一份被改过的清单把用户盘上的东西删掉。</para>
+        /// </summary>
+        private static bool TryResolve(string root, string rel, out string full)
+        {
+            full = "";   // 失败时留空串 —— 调用方只看返回值，不当它是合法路径
+            if (rel.Length == 0) return false;
+            if (rel[0] == '/' || rel[0] == '\\') return false;
+            if (rel.Length > 1 && rel[1] == ':') return false;          // C:/...
+            foreach (var seg in rel.Split('/'))
+            {
+                if (seg.Length == 0 || seg == "." || seg == "..") return false;
+            }
+            try
+            {
+                string r = Path.GetFullPath(root)
+                               .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string c = Path.GetFullPath(Path.Combine(r, rel.Replace('/', Path.DirectorySeparatorChar)));
+                if (!c.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return false;
+                full = c;
+                return true;
+            }
+            catch { return false; }
         }
 
         /// <summary>
