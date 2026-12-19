@@ -46,9 +46,9 @@ namespace ForgeNeoLauncher
             psi.Environment["PIP_INDEX_URL"] = pypi;
 
             // Forge 的 prepare_environment() 读这个，拼成 torch 的 --extra-index-url
-            // 默认装的是 cu130 三件套，故这里按 cu130 给；用户在 PyTorch 页选了别的支线时，
-            // TorchManager 会显式传 --index-url，不依赖这一个变量。
-            psi.Environment["TORCH_INDEX_URL"] = DownloadSource.TorchIndex(source, "cu130");
+            // 上游默认装的是 cu134 三件套（torch 2.15.0 + tv 0.29.2），故这里按 cu134 给；
+            // 用户在 PyTorch 页选了别的支线时，TorchManager 会显式传 --index-url，不依赖这一个变量。
+            psi.Environment["TORCH_INDEX_URL"] = DownloadSource.TorchIndex(source, "cu134");
         }
 
         /// <summary>

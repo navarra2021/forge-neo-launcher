@@ -1274,7 +1274,7 @@ namespace ForgeNeoLauncher
             string src = advOpts.MirrorSource;
             DeploySourceHint.Text =
                 $"PyPI 包　：{DownloadSource.PyPiIndex(src)}\n" +
-                $"PyTorch　：{DownloadSource.TorchIndex(src, "cu130")}";
+                $"PyTorch　：{DownloadSource.TorchIndex(src, "cu134")}";
         }
 
         /// <summary>「开始部署 / 重新部署」按钮</summary>
@@ -3748,7 +3748,7 @@ namespace ForgeNeoLauncher
             if (SourceHint == null) return;
 
             string src = advOpts.MirrorSource;
-            var branch = (TorchBranchBox?.SelectedItem as TorchBranch)?.Id ?? "cu130";
+            var branch = (TorchBranchBox?.SelectedItem as TorchBranch)?.Id ?? "cu134";
 
             SourceHint.Text =
                 $"PyPI 包　：{ForgeNeoLauncher.DownloadSource.PyPiIndex(src)}\n" +

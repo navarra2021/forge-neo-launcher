@@ -122,6 +122,10 @@ namespace ForgeNeoLauncher
     ///      硬装 torchaudio==2.13.0 会直接 404。
     ///   3. **2.15 起 cu126 / cu130 停止构建**（2026-10-31 实测：cu130 索引里 2.15 条目为 0）
     ///      ⇒ cu130 的天花板是 **2.14.1**，要装 2.15 只能走 **cu132 / cu134**。
+    ///   4. **2026-12-18 起上游 Forge 把默认装法与版本检查都提到了 2.15.0 + cu134**
+    ///      （`modules/launch_utils.py` 的 `prepare_environment()`，`errors.py` 期望 ≥ 2.15.0）
+    ///      ⇒ 启动器的默认支线同步切到 **cu134**；索引里 cu134 还有 2.16.0，但上游钉的是 2.15.0，
+    ///      表里只列上游认的那一组（cu134 的 torchvision 也只有 0.29.2）。
     /// </summary>
     public static class TorchManager
     {
@@ -135,6 +139,19 @@ namespace ForgeNeoLauncher
         {
             return new List<TorchBranch>
             {
+                // ⚠ 2026-12-18：上游 Forge 把 prepare_environment 的默认装法与版本检查都提到了
+                //   torch 2.15.0 + cu134（cu134 索引里只有 torch 2.15.0 / 2.16.0 与 torchvision 0.29.2）。
+                //   ⇒ cu134 放在首位 ＝ 全新部署的默认选中项，与上游默认一致。
+                //   索引里虽有 2.16.0，但上游钉的是 2.15.0 —— 表里不列没上游背书的那组。
+                new TorchBranch
+                {
+                    Id = "cu134", CudaVersion = "13.4", Title = "CUDA 13.4 (cu134)",
+                    Description = "CUDA 13.4 — 与上游 Forge 默认一致（需较新的 NVIDIA 驱动）；适用于 RTX 20 系列及更新显卡",
+                    Builds = new List<TorchBuild>
+                    {
+                        new TorchBuild { Torch = "2.15.0", TorchVision = "0.29.2", Note = "该支线最新（上游 Forge 默认）" },
+                    }
+                },
                 new TorchBranch
                 {
                     Id = "cu130", CudaVersion = "13.0", Title = "CUDA 13.0 (cu130)",
@@ -149,14 +166,11 @@ namespace ForgeNeoLauncher
                         new TorchBuild { Torch = "2.10.0", TorchVision = "0.25.0", TorchAudio = "2.10.0" },
                     }
                 },
-                // ⚠ 顺序有意为之：cu132 虽然是更新的 CUDA，但**不放在首位** ——
-                //   MainWindow 刷新下拉框时用 branches[0] 兜「首次打开」的默认选中项
-                //   （见 RefreshTorchBranches 的 `?? branches[0]`），放首位就等于
-                //   把全新部署的默认版本悄悄切到 2.15。那是另一个决定，本次没做。
+                // cu132 仍排在 cu130 之后：它虽也能装 2.15.0，但已不是上游默认，留作备选支线。
                 new TorchBranch
                 {
                     Id = "cu132", CudaVersion = "13.2", Title = "CUDA 13.2 (cu132)",
-                    Description = "CUDA 13.2 — 2.15 起的默认支线（需 NVIDIA 驱动 580+）；适用于 RTX 20 系列及更新显卡",
+                    Description = "CUDA 13.2 — 备选支线（可装 2.15.0，需 NVIDIA 驱动 580+）；适用于 RTX 20 系列及更新显卡",
                     Builds = new List<TorchBuild>
                     {
                         new TorchBuild { Torch = "2.15.0", TorchVision = "0.29.2", Note = "该支线最新" },

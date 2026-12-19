@@ -92,7 +92,7 @@ namespace ForgeNeoLauncher
         /// <summary>PyTorch wheel 索引地址。<paramref name="branch"/> 形如 cu130。</summary>
         public static string TorchIndex(string? v, string branch)
         {
-            if (string.IsNullOrWhiteSpace(branch)) branch = "cu130";
+            if (string.IsNullOrWhiteSpace(branch)) branch = "cu134";
             return IsOfficial(v)
                 ? $"https://download.pytorch.org/whl/{branch}"
                 : $"https://mirror.sjtu.edu.cn/pytorch-wheels/{branch}";
