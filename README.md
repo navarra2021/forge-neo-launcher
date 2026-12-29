@@ -6,11 +6,11 @@
 
 **给 [sd-webui-forge-neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo) 的 Windows 图形化启动器**
 
-一键启动 · 实时日志 · 环境体检 · 便携部署 · 主题切换
+一键启动 · 实时日志 · 环境体检 · 便携部署 · 疑难解答 · 主题切换
 
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4)
-![.NET](https://img.shields.io/badge/.NET-8.0-512BD4)
+![.NET](https://img.shields.io/badge/.NET-10.0-512BD4)
 
 </div>
 
@@ -25,14 +25,15 @@
 | 模块 | 说明 |
 |---|---|
 | **首页** | 大字启动按钮、常用文件夹快捷入口、运行状态一览 |
-| **一键部署** | 打开即体检：内核文件 → venv → 随包运行时。不合格自动跳转 |
+| **一键部署** | 打开即体检：内核文件 → venv → 随包运行时；部署前还做系统预检（路径 / 磁盘 / 权限 / 长路径 / 杀软 / 显卡），硬性不合格会直接拦截并把现有文件留在原地 |
 | **实时日志** | 直接读 Forge 的 stdout，不伪造百分比；跑图时进度按真实 tqdm 走 |
 | **内核更新** | 检测上游仓库的分支与提交，只更新 Forge Neo 本体 |
 | **插件管理** | 独立一页：列出全部扩展（含手动解压、没有 `.git` 的那些），装 / 卸 / 启停 / 逐项更新 |
 | **模型管理** | 独立一页：列出每个模型目录里**有什么文件、多大**（含你自己建的目录与高级选项里追加的目录），可搜索、可一键打开。**只列模型本身** —— 伴生的 `.civitai.info` / `.preview.png` / `.json` / `.sha256`、以及上游自带的占位说明会被自动收起来（收掉了多少会写在界面上） |
-| **PyTorch 环境** | 按显卡算力挑选 torch / torchvision 组合，独立安装进 venv |
+| **PyTorch 环境** | 按显卡挑选 CUDA 支线（cu134 默认 / cu130 / cu132 / cu128 / cu126）与对应的 torch / torchvision，独立安装进 venv |
+| **疑难解答** | 独立一页：8 项只读环境体检 + 安全可逆的排障操作（安全模式启动、备份并重置 WebUI 配置、打开日志、清 tmp 缓存）+ 一键导出脱敏诊断包 |
 | **高级选项** | 常用命令行参数可视化（含服务端口，被占用时可自动让位），含参数预览 |
-| **依赖下载源** | 国内镜像（阿里云 PyPI + 上海交大 torch wheel）/ 官方源，一键切换 |
+| **依赖下载源** | 国内加速（清华 TUNA PyPI + 上海交大 torch wheel，默认）/ 官方源，一键切换 |
 | **主题** | 浅色 / 深色，偏好写进 `launcher.cfg` |
 
 ## 快速开始
@@ -79,9 +80,13 @@ launcher-src/
   AdvancedOptions.cs     高级选项模型 → 启动参数
   DownloadSource.cs      下载源（镜像 / 官方）
   DeployState.cs         三态体检
-  DeployManager.cs       建 venv（只管这一步）
+  DeployManager.cs       建 venv 与部署/启动前预检的落地
+  VenvEnvironment.cs     随包环境检查与搬移后修复（pyvenv.cfg / 解释器 / pip）
   TorchManager.cs        PyTorch 环境
   PortGuard.cs           端口探测与归属判断（是谁占着）
+  Troubleshooter.cs      疑难解答：环境体检、可逆排障操作、诊断包
+  ProxyEnv.cs            子进程环境变量（NO_PROXY 合并等）
+  ExtensionPatches.cs    扩展补丁（拉起 Forge 前重打）
   UpdateHttp.cs          HTTPS 拉取（GitHub 要带 UA，否则 403）
   UpdateInfo.cs          两个更新模型 + UpdateState
   CoreUpdater.cs         内核的检测与更新

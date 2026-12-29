@@ -128,35 +128,8 @@ namespace ForgeNeoLauncher
         public int? EffectivePort;
 
         /// <summary>
-        /// 启动时检查并补装扩展依赖（默认<b>开</b>）。
-        ///
-        /// <para><b>它控制 <c>--skip-install</c> 发不发</b>，而不是普通的启动参数 ——
-        /// 所以不进 <see cref="AppendTo"/>，由 <c>MainWindow.BuildFinalArgs()</c> 统一裁决。
-        /// 键名仍落在 <c>Adv.</c> 前缀下，便于和其余高级选项一起读写。</para>
-        ///
-        /// <para><b>为什么需要这个开关</b>：<c>--skip-install</c> 在 Forge 里是<b>一票制</b>，
-        /// 它同时关掉三件事：</para>
-        /// <list type="number">
-        ///   <item><c>launch_utils.run_pip()</c> 的第一行 <c>if args.skip_install: return</c>
-        ///         —— 所有在线安装（onnxruntime 等）</item>
-        ///   <item><c>prepare_environment()</c> 里的 <c>install_requirements()</c></item>
-        ///   <item><c>run_extensions_installers()</c> —— 逐个执行 <c>extensions/*/install.py</c></item>
-        /// </list>
-        ///
-        /// <para><b>踩过的坑</b>：原先的判据是 <c>if (HasTorch) 加 --skip-install</c>。
-        /// 看着合理（"依赖装好了就不用再装"），实则<b>只对第 1、2 件成立</b> ——
-        /// 第 3 件（扩展依赖）与 torch 在不在毫无关系。
-        /// 于是只要 torch 装好，<b>以后再装任何扩展，它的 <c>install.py</c> 永远跑不到</b>，
-        /// 表现为「扩展报 <c>ModuleNotFoundError: 某个第三方包</c>」——
-        /// 症状离原因极远，排查起来非常绕（wd14-tagger 缺 <c>jsonschema</c> 就是这么来的）。
-        /// </para>
-        ///
-        /// <para>⚠ <b>判据不能兼职</b>：<c>HasTorch</c> 回答的是"torch 在不在"，
-        /// 它回答不了"扩展依赖要不要补"。这两件事必须分开问。</para>
-        ///
-        /// <para><b>代价</b>：开着时每次启动会跑一遍各扩展的 <c>install.py</c>。
-        /// 但 <c>requirements_met()</c> / <c>is_installed()</c> 的守卫会让已装好的依赖
-        /// 直接跳过，实测只多几秒。关掉可换回最快启动。</para>
+        /// 启动时补装扩展依赖（默认开）。由子进程环境变量传给 Forge，
+        /// 关闭时仍照常安装缺失的核心依赖。
         /// </summary>
         public bool InstallExtDeps = true;
 

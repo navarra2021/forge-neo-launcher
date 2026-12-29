@@ -258,26 +258,10 @@ namespace ForgeNeoLauncher
             return null;
         }
 
-        /// <summary>venv 是否已建好（部署完成的标志之一）</summary>
-        public static bool HasVenv => File.Exists(PythonExe);
+        /// <summary>虚拟环境的文件与基础解释器已就位；启动前另行运行解释器校验。</summary>
+        public static bool HasVenv => VenvEnvironment.Inspect().Status == VenvStatus.Ready;
 
-        /// <summary>
-        /// 现在<b>能不能</b>把 venv 建出来 —— 即随包 uv 与随包 Python 是否都在位。
-        ///
-        /// <para><b>为什么单独抽成一个只读判断</b>：它只有一类调用方，但那一类很要命 ——
-        /// 【重新部署环境】是<b>先删后建</b>的。随包运行时不在时（开发目录就是这种形态：
-        /// 有 venv、没 runtime；或用户照着 <see cref="Inspect"/> 的注释
-        /// 把"功成身退"的 runtime 删了），旧代码会在删完之后才发现建不了 ——
-        /// 用户手里只剩一个空目录和一句「包不完整，请重新解压整合包」，
-        /// 而代价是几 GB 已装依赖现场蒸发。</para>
-        ///
-        /// <para>所以判据必须<b>先于删除</b>求值：能不能重建是只读的、可以提前问；
-        /// 删除是不可逆的、问晚了就来不及。</para>
-        ///
-        /// <para>注意它与 <see cref="PrerequisitesOk"/> 的区别：那个回答「<i>现在能不能用</i>」
-        /// （venv 在就算能用，runtime 缺了也无所谓），这个回答「<i>重建得起来吗</i>」。
-        /// <b>两个问题，别拿一个的答案去答另一个</b> —— 这正是 v0.25 那个坑的形态。</para>
-        /// </summary>
+        /// <summary>创建或备份重建前检查随包 uv 与 Python。路径修复只需要匹配的 Python。</summary>
         public static bool CanCreateVenv => File.Exists(UvExe) && FindBundledPython() != null;
 
         /// <summary>
@@ -318,11 +302,8 @@ namespace ForgeNeoLauncher
         /// </summary>
         public static List<PathCheck> Inspect()
         {
-            // ⚠ 随包运行时的「必要性」取决于 venv 建没建：
-            //   runtime\python 与 runtime\uv 的唯一用途就是建 venv。
-            //   venv 一旦建好，这两样东西就功成身退 —— 删掉也不影响运行。
-            //   （开发目录就是这种形态：有 venv、没 runtime，不该被误判成「包坏了」）
-            bool needRuntime = !HasVenv;
+            var venv = VenvEnvironment.Inspect();
+            bool needRuntime = venv.Status is VenvStatus.Missing or VenvStatus.Invalid;
             var py = FindBundledPython();
             bool uvOk = File.Exists(UvExe);
 
@@ -343,36 +324,13 @@ namespace ForgeNeoLauncher
                         ? $"未随包携带 —— {UvExe}"
                         : "未随包携带；当前虚拟环境已建好，不影响使用"), needRuntime),
 
-                new PathCheck("虚拟环境", HasVenv,
-                    HasVenv ? PythonExe : "尚未创建（一键部署可以现场建好）", false)
+                new PathCheck("虚拟环境", venv.Status == VenvStatus.Ready, venv.Detail, false)
             };
 
             if (File.Exists(DeployStateFile))
                 list.Add(new PathCheck("部署状态文件", true, DeployStateFile, false));
 
             return list;
-        }
-
-        /// <summary>
-        /// 当前状态下「必不可少」的东西是否齐备。
-        ///
-        /// <para><b>它的含义随 venv 状态而变</b>，这正是关键：</para>
-        /// <list type="bullet">
-        ///   <item>venv <b>已建好</b> —— 只核内核关键文件（运行时已功成身退）</item>
-        ///   <item>venv <b>未建</b> —— 还要核随包 Python 与 uv（缺了就没法建 venv）</item>
-        /// </list>
-        ///
-        /// <para>早先的版本无条件要求随包 Python 与 uv 齐备，结果把「有 venv、无 runtime」
-        /// 的开发目录误判成「包不完整，请重新解压」—— 用户手上明明是一个能正常跑的环境。</para>
-        /// </summary>
-        public static bool PrerequisitesOk
-        {
-            get
-            {
-                foreach (var c in Inspect())
-                    if (c.Required && !c.Ok) return false;
-                return true;
-            }
         }
 
         /// <summary>缺了哪些「当前必须有」的项（空列表 = 都齐备）。界面据此逐条列缺什么</summary>

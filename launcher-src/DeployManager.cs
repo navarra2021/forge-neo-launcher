@@ -26,6 +26,8 @@ namespace ForgeNeoLauncher
     {
         /// <summary>建 venv 的超时。实测 38 秒（含从镜像拉 pip），给足余量。</summary>
         private const int VenvTimeoutMs = 600_000;
+        private static readonly TimeSpan VenvTimeout = TimeSpan.FromMilliseconds(VenvTimeoutMs);
+        private static readonly TimeSpan UvStopTimeout = TimeSpan.FromSeconds(10);
 
         // ==================== 环境变量注入 ====================
 
@@ -151,7 +153,7 @@ namespace ForgeNeoLauncher
             "# 本文件由 Forge Neo 启动器自动生成，请勿手工编辑（每次启动会按 requirements.txt 重算）。\n" +
             "#\n" +
             "# 内容：Forge 的 requirements.txt 里所有「包名==版本」行。\n" +
-            "# 用途：通过 PIP_CONSTRAINT / UV_CONSTRAINT 交给 pip 与 uv。\n" +
+            "# 用途：仅在扩展安装时通过 PIP_CONSTRAINT / UV_CONSTRAINT 交给 pip 与 uv。\n" +
             "#       constraint 只限制版本、不会主动安装任何包 ——\n" +
             "#       所以它等于在说「这些包只能选这些版本」。\n" +
             "#\n" +
@@ -176,7 +178,7 @@ namespace ForgeNeoLauncher
         ///
         /// <para>⚠ <b>已知代价</b>：pip 判定"无解"时会逐一回溯候选版本，可能很慢
         /// （实测一次完整的 <c>--ignore-installed</c> dry-run 约 7 分钟）。
-        /// 所以它只是<b>兜底</b>，主防线是 <c>AdvancedOptions.InstallExtDeps</c> 默认关。</para>
+        /// 扩展若确实与当前钉版冲突，可关闭 <c>AdvancedOptions.InstallExtDeps</c> 后先启动本体。</para>
         /// </summary>
         public static int RefreshPipConstraints()
         {
@@ -216,30 +218,14 @@ namespace ForgeNeoLauncher
         }
 
         /// <summary>
-        /// 把钉版约束挂到子进程上。
-        ///
-        /// <para>两个变量名都已实测确认：pip 认 <c>PIP_CONSTRAINT</c>，
-        /// uv 认 <c>UV_CONSTRAINT</c>（见 <c>uv pip install --help</c> 里的
-        /// <c>[env: UV_CONSTRAINT=]</c>）。</para>
-        ///
-        /// <para>约束文件生成失败（或 requirements.txt 读不到）时<b>什么都不设</b> ——
-        /// 一个指向不存在文件的 constraint 会让 pip 直接报错退出，
-        /// 那等于把"兜底"变成"主流程故障"。</para>
+        /// 只把约束文件的位置交给 Forge，由 run_extension_installer 设置
+        /// PIP_CONSTRAINT / UV_CONSTRAINT。两者都支持 file URI，并会按空格拆分裸路径。
         /// </summary>
         public static void ApplyConstraintEnv(ProcessStartInfo psi)
         {
-            try
-            {
-                if (RefreshPipConstraints() == 0) return;
-                if (!File.Exists(AppPaths.PipConstraintsFile)) return;
-
-                psi.Environment["PIP_CONSTRAINT"] = AppPaths.PipConstraintsFile;
-                psi.Environment["UV_CONSTRAINT"] = AppPaths.PipConstraintsFile;
-            }
-            catch
-            {
-                // 同上：兜底失败就退化成"没有兜底"，不能被它带崩
-            }
+            psi.Environment.Remove("FORGE_NEO_EXTENSION_CONSTRAINT");
+            if (RefreshPipConstraints() > 0 && File.Exists(AppPaths.PipConstraintsFile))
+                psi.Environment["FORGE_NEO_EXTENSION_CONSTRAINT"] = new Uri(AppPaths.PipConstraintsFile).AbsoluteUri;
         }
 
         // ==================== 建 venv ====================
@@ -257,25 +243,37 @@ namespace ForgeNeoLauncher
         /// 所以给的是短句 + uv 原样输出，不带我们自己的路径/参数铺陈。</para>
         /// </summary>
         public static async Task<(bool ok, string msg)> CreateVenvAsync(string? source, Action<string> log,
-                                                                        Action<string>? stage = null)
+                                                                          Action<string>? stage = null)
+        {
+            var result = await CreateVenvCoreAsync(source, log, stage, Process.Start, VenvTimeout, UvStopTimeout);
+            return (result.Ok, result.Message);
+        }
+
+        private readonly record struct VenvCreation(bool Ok, string Message, bool CanRestore = true);
+
+        private static async Task<VenvCreation> CreateVenvCoreAsync(string? source, Action<string> log,
+            Action<string>? stage, Func<ProcessStartInfo, Process?> startUv, TimeSpan timeout, TimeSpan stopTimeout)
         {
             void Stage(string s) => stage?.Invoke(s);
+
+            var venv = VenvEnvironment.Inspect();
+            if (venv.Status == VenvStatus.Ready)
+            {
+                var (ok, detail) = await VenvEnvironment.ProbeAsync();
+                VenvEnvironment.RecordProbeFailure(ok ? null : detail);
+                return ok ? new(true, "虚拟环境已存在，无需重建") : new(false, detail);
+            }
+            if (venv.Status != VenvStatus.Missing) return new(false, venv.Detail);
 
             log("检查随包运行时 ...");
             Stage("检查随包运行时");
 
             if (!File.Exists(AppPaths.UvExe))
-                return (false, $"找不到随包 uv：{AppPaths.UvExe}（包不完整，请重新解压整合包）");
+                return new(false, $"找不到随包 uv：{AppPaths.UvExe}（包不完整，请重新解压整合包）");
 
             var py = AppPaths.FindBundledPython();
             if (py == null)
-                return (false, $"找不到随包 Python：{AppPaths.BundlePyDir} 下没有 python.exe（包不完整，请重新解压整合包）");
-
-            if (File.Exists(AppPaths.PythonExe))
-            {
-                Stage("虚拟环境已存在");
-                return (true, "虚拟环境已存在，无需重建");
-            }
+                return new(false, $"找不到随包 Python：{AppPaths.BundlePyDir} 下没有 python.exe（包不完整，请重新解压整合包）");
 
             log($"uv        : {AppPaths.UvExe}");
             log($"Python    : {py}");
@@ -296,6 +294,8 @@ namespace ForgeNeoLauncher
             psi.ArgumentList.Add(AppPaths.VenvDir);
             psi.ArgumentList.Add("--python");
             psi.ArgumentList.Add(py);
+            // 让 uv 生成可随目录移动的入口脚本；pyvenv.cfg 的 home 仍需单独修复。
+            psi.ArgumentList.Add("--relocatable");
             psi.ArgumentList.Add("--seed");
 
             ApplyUvEnv(psi);
@@ -307,47 +307,52 @@ namespace ForgeNeoLauncher
             var sw = Stopwatch.StartNew();
             try
             {
-                using var p = Process.Start(psi);
-                if (p == null) return (false, "无法启动 uv.exe");
+                using var p = startUv(psi);
+                if (p == null) return new(false, "无法启动 uv.exe");
 
-                // uv 把进度写到 stderr，两边都收，按原样喂给日志区；
-                // 同时把每一行也送去部署页，那里只显示最新一行 —— 静默期这就是"活着"的证据
-                p.OutputDataReceived += (s, e) => { if (e.Data != null) { log("  " + e.Data); Stage(e.Data); } };
-                p.ErrorDataReceived += (s, e) => { if (e.Data != null) { log("  " + e.Data); Stage(e.Data); } };
-                p.BeginOutputReadLine();
-                p.BeginErrorReadLine();
-
-                bool exited = await Task.Run(() => p.WaitForExit(VenvTimeoutMs));
-                if (!exited)
+                try
                 {
-                    try { p.Kill(true); } catch { }
-                    return (false, $"建 venv 超时（超过 {VenvTimeoutMs / 60000} 分钟），已中断");
+                    // 两个输出流都收：uv 的进度在 stderr。
+                    p.OutputDataReceived += (s, e) => { if (e.Data != null) { log("  " + e.Data); Stage(e.Data); } };
+                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) { log("  " + e.Data); Stage(e.Data); } };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
+                    await p.WaitForExitAsync().WaitAsync(timeout);
+                }
+                catch (Exception ex)
+                {
+                    string error = ex is TimeoutException
+                        ? $"建 venv 超时（超过 {VenvTimeoutMs / 60000} 分钟）"
+                        : "等待 uv 失败：" + ex.Message;
+                    return await StopVenvCreationAsync(p, error, stopTimeout);
                 }
 
-                // 等异步输出读完，否则最后几行（通常正是错误信息）会丢
-                await Task.Delay(300);
                 sw.Stop();
 
                 if (p.ExitCode != 0)
                 {
                     string hint = Directory.Exists(AppPaths.VenvDir)
-                        ? $"　如果 venv 目录是上次失败留下的残骸，手动删掉 {AppPaths.VenvDir} 再试一次即可。"
+                        ? "。可在【一键部署】备份未完成的环境后重试。"
                         : "";
-                    return (false, $"uv venv 退出码 {p.ExitCode}{hint}");
+                    return new(false, $"uv venv 退出码 {p.ExitCode}{hint}");
                 }
             }
             catch (Exception ex)
             {
-                return (false, "建 venv 失败：" + ex.Message);
+                return new(false, "建 venv 失败：" + ex.Message);
             }
 
             Stage("校验虚拟环境 ...");
-            if (!File.Exists(AppPaths.PythonExe))
-                return (false, $"uv 报告成功，但没找到 {AppPaths.PythonExe}（venv 结构异常）");
+            VenvEnvironment.RecordProbeFailure(null);
+            var check = VenvEnvironment.Inspect();
+            if (check.Status != VenvStatus.Ready) return new(false, check.Detail);
+            var (pythonOk, venvPyVer) = await VenvEnvironment.ProbeAsync(Path.GetDirectoryName(py));
+            VenvEnvironment.RecordProbeFailure(pythonOk ? null : venvPyVer);
+            if (!pythonOk) return new(false, venvPyVer);
 
             // 落地部署记录 —— deploy.json 不进发布包（含绝对路径），只在本地有意义
             Stage("写入部署记录 ...");
-            string venvPyVer = DetectPythonVersion(AppPaths.PythonExe);
             var st = DeployState.Capture("", "", DownloadSource.Normalize(source), venvPyVer);
             bool saved = st.Save(AppPaths.DeployStateFile);
 
@@ -355,31 +360,76 @@ namespace ForgeNeoLauncher
             log(saved ? $"已写入部署记录：{AppPaths.DeployStateFile}"
                       : $"⚠ 部署记录写入失败（不影响使用）：{AppPaths.DeployStateFile}");
 
-            return (true, $"虚拟环境创建完成（Python {venvPyVer}，耗时 {sw.Elapsed.TotalSeconds:F1} 秒）");
+            return new(true, $"虚拟环境创建完成（Python {venvPyVer}，耗时 {sw.Elapsed.TotalSeconds:F1} 秒）");
         }
 
-        /// <summary>读 venv 里 python 的真实版本号；失败返回「未知」</summary>
-        private static string DetectPythonVersion(string pythonExe)
+        private static async Task<VenvCreation> StopVenvCreationAsync(Process uv, string error, TimeSpan timeout)
         {
             try
             {
-                var psi = new ProcessStartInfo(pythonExe)
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                psi.ArgumentList.Add("-c");
-                psi.ArgumentList.Add("import sys;print('%d.%d.%d'%sys.version_info[:3])");
+                try { if (!uv.HasExited) uv.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (uv.HasExited) { }
 
-                using var p = Process.Start(psi);
-                if (p == null) return "未知";
-                string outp = p.StandardOutput.ReadToEnd().Trim();
-                p.WaitForExit(15_000);
-                return string.IsNullOrWhiteSpace(outp) ? "未知" : outp;
+                // Also wait for redirected streams to close: a descendant can still hold them open.
+                await uv.WaitForExitAsync().WaitAsync(timeout);
+                return new(false, error + "，uv 已退出。");
             }
-            catch { return "未知"; }
+            catch (Exception ex)
+            {
+                string detail = $"{error}，无法确认 uv 及其子进程均已退出（uv PID {uv.Id}）：{ex.Message}。请确认相关进程均已退出后再重新打开启动器。";
+                VenvEnvironment.BlockUntilRestart(detail);
+                return new(false, detail, CanRestore: false);
+            }
+        }
+
+        /// <summary>保留旧环境，若新环境创建失败则尝试自动恢复。</summary>
+        public static Task<(bool ok, string msg)> RecreateVenvAsync(string? source, Action<string> log,
+                                                                      Action<string>? stage = null) =>
+            RecreateVenvCoreAsync(source, log, stage, Process.Start, VenvTimeout, UvStopTimeout);
+
+        private static async Task<(bool ok, string msg)> RecreateVenvCoreAsync(string? source, Action<string> log,
+            Action<string>? stage, Func<ProcessStartInfo, Process?> startUv, TimeSpan timeout, TimeSpan stopTimeout)
+        {
+            if (VenvEnvironment.RestartRequired is string detail) return (false, detail);
+            if (!AppPaths.CanCreateVenv) return (false, "缺少随包运行时，现有虚拟环境未改动。");
+            if (!Directory.Exists(AppPaths.VenvDir))
+            {
+                var created = await CreateVenvCoreAsync(source, log, stage, startUv, timeout, stopTimeout);
+                return (created.Ok, created.Message);
+            }
+
+            // Backups remain within runtime (excluded from the portable ZIP). A directory move
+            // keeps the existing packages in place on disk and avoids copying several GB.
+            string backupDir = Path.Combine(AppPaths.RuntimeDir, "venv-backups");
+            string backup = Path.Combine(backupDir, DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                Directory.CreateDirectory(backupDir);
+                Directory.Move(AppPaths.VenvDir, backup);
+            }
+            catch (Exception ex) { return (false, "无法备份现有虚拟环境：" + ex.Message); }
+
+            string? previousFailure = VenvEnvironment.ProbeFailure;
+            string error;
+            try
+            {
+                log($"旧虚拟环境已备份：{backup}");
+                var result = await CreateVenvCoreAsync(source, log, stage, startUv, timeout, stopTimeout);
+                if (result.Ok) return (true, result.Message);
+                if (!result.CanRestore) return (false, $"{result.Message} 旧环境保留在：{backup}");
+                error = result.Message;
+            }
+            catch (Exception ex) { error = ex.Message; }
+
+            try
+            {
+                if (Directory.Exists(AppPaths.VenvDir))
+                    Directory.Move(AppPaths.VenvDir, backup + "-failed-new");
+                Directory.Move(backup, AppPaths.VenvDir);
+                VenvEnvironment.RecordProbeFailure(previousFailure);
+                return (false, $"{error} 已恢复旧虚拟环境。");
+            }
+            catch (Exception ex) { return (false, $"{error} 无法恢复旧环境：{ex.Message}。备份位置：{backup}"); }
         }
     }
 }

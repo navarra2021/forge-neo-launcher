@@ -542,7 +542,7 @@
                     <TextBlock Text="Forge Neo 启动器" FontSize="12.5" Margin="8,0,0,0"
                                VerticalAlignment="Center"
                                Foreground="{DynamicResource TitleBarText}"/>
-                    <TextBlock x:Name="TitleVersionText" Text="v0.40" FontSize="11" Margin="7,0,0,0"
+                    <TextBlock x:Name="TitleVersionText" FontSize="11" Margin="7,0,0,0"
                                VerticalAlignment="Center"
                                Foreground="{DynamicResource SubtitleText}"/>
                 </StackPanel>
@@ -594,7 +594,7 @@
                                    HorizontalAlignment="Center" Margin="0,6,0,0"/>
                         <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}"
                                 BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,4,0,0">
-                            <TextBlock x:Name="LogoVersionText" Text="v0.40"
+                            <TextBlock x:Name="LogoVersionText"
                                        Foreground="{DynamicResource SubtitleText}" FontSize="8.5"
                                        HorizontalAlignment="Center"/>
                         </Border>
@@ -933,6 +933,10 @@
                                             <TextBlock x:Name="DeployCheckHint" Style="{StaticResource AdvHint}"
                                                        Margin="0,2,0,10" TextWrapping="Wrap" Text=""/>
                                             <StackPanel x:Name="DeployCheckList"/>
+                                            <Border Height="1" Background="{DynamicResource CardBorder}" Margin="0,10,0,10"/>
+                                            <TextBlock Text="系统环境预检（路径 / 空间 / 权限 / 杀软 / 显卡）" FontSize="12.5" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TopBtnText}" Margin="0,0,0,4"/>
+                                            <StackPanel x:Name="DeploySysCheckList"/>
                                         </StackPanel>
                                     </Border>
 
@@ -1056,7 +1060,7 @@
                                                Foreground="{DynamicResource TopBtnText}" VerticalAlignment="Center"/>
                                     <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}"
                                             BorderThickness="1" CornerRadius="4" Padding="6,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                                        <TextBlock x:Name="VerLauncherVerText" Text="启动器 v0.40"
+                                        <TextBlock x:Name="VerLauncherVerText"
                                                    Foreground="{DynamicResource SubtitleText}" FontSize="10.5"/>
                                     </Border>
                                     <TextBlock x:Name="VerStatusText" Text="" FontSize="12" Margin="14,0,0,0"
@@ -2030,6 +2034,107 @@
                                                Foreground="{DynamicResource StateDetail}"/>
                                 </StackPanel>
                             </Border>
+                        </Grid>
+                    </Border>
+
+                    <!-- ============ 疑难解答视图 ============ -->
+                    <Border x:Name="FixView" Background="{DynamicResource WindowBg}" Visibility="Collapsed" Padding="20,16">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+
+                            <!-- 标题栏 -->
+                            <DockPanel Grid.Row="0" Margin="0,0,0,12">
+                                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                                    <TextBlock Text="&#xE90F;" FontFamily="Segoe MDL2 Assets" FontSize="18"
+                                               Foreground="{DynamicResource TopBtnText}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="疑难解答" FontSize="17" FontWeight="SemiBold" Margin="10,0,0,0"
+                                               Foreground="{DynamicResource TopBtnText}" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="FixStatusText" Text="" FontSize="12" Margin="14,0,0,0"
+                                               Foreground="{DynamicResource StateDetail}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                                    <Button x:Name="BtnFixRefresh" Content="重新体检" Style="{StaticResource TopBtn}"
+                                            Height="32" Padding="14,0" Margin="6,0" Click="FixRefresh_Click"/>
+                                    <Button x:Name="BtnFixDiag" Content="导出诊断包" Style="{StaticResource TopBtnPrimary}"
+                                            Height="32" Padding="16,0" Margin="6,0" Click="FixDiag_Click"/>
+                                </StackPanel>
+                            </DockPanel>
+
+                            <!-- 常用排障与安全修复操作 -->
+                            <Border Grid.Row="1" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}"
+                                    BorderThickness="1" CornerRadius="10" Padding="16,13" Margin="0,0,0,12">
+                                <StackPanel>
+                                    <TextBlock Text="常用排障操作" FontSize="13.5" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TopBtnText}"/>
+                                    <TextBlock Style="{StaticResource AdvHint}" Margin="0,2,0,10" TextWrapping="Wrap"
+                                               Text="所有修复操作均为安全或可逆动作：配置重置会自动备份原文件，不会删除模型、输出图片或已安装的依赖。"/>
+                                    <WrapPanel Orientation="Horizontal">
+                                        <Button x:Name="BtnFixSafeStart" Content="安全模式启动（禁第三方扩展）"
+                                                Style="{StaticResource TopBtn}" Height="32" Padding="14,0" Margin="0,0,8,6"
+                                                Click="FixSafeStart_Click"
+                                                ToolTip="仅本次以 --disable-extra-extensions 启动，用于排查是不是某个第三方插件导致崩溃"/>
+                                        <Button x:Name="BtnFixResetCfg" Content="备份并重置 WebUI 配置"
+                                                Style="{StaticResource TopBtn}" Height="32" Padding="14,0" Margin="0,0,8,6"
+                                                Click="FixResetWebUiConfig_Click"
+                                                ToolTip="将 config.json / ui-config.json 重命名为 .bak 备份，解决 VERSION_UID 冲突或界面异常"/>
+                                        <Button x:Name="BtnFixOpenLogs" Content="打开日志目录"
+                                                Style="{StaticResource TopBtn}" Height="32" Padding="14,0" Margin="0,0,8,6"
+                                                Click="FixOpenLogs_Click"
+                                                ToolTip="打开 logs\\ 目录查看 pip-install.log 全量依赖安装日志"/>
+                                        <Button x:Name="BtnFixOpenCrash" Content="查看崩溃日志"
+                                                Style="{StaticResource TopBtn}" Height="32" Padding="14,0" Margin="0,0,8,6"
+                                                Click="FixOpenCrash_Click"
+                                                ToolTip="查看启动器未捕获异常记录 launcher-crash.log（无崩溃时提示无记录）"/>
+                                        <Button x:Name="BtnFixClearTmp" Content="清理 tmp 缓存"
+                                                Style="{StaticResource TopBtn}" Height="32" Padding="14,0" Margin="0,0,0,6"
+                                                Click="FixClearTmp_Click"
+                                                ToolTip="清空 tmp\\ 临时目录（不影响环境与模型）"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 环境体检清单 -->
+                            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled">
+                                <ItemsControl x:Name="FixCheckList">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}"
+                                                    BorderThickness="1" CornerRadius="10" Padding="14,11" Margin="0,0,0,8">
+                                                <StackPanel>
+                                                    <DockPanel>
+                                                        <Border x:Name="fixBadge" DockPanel.Dock="Right" Background="#4CAF50"
+                                                                CornerRadius="4" Padding="8,2" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding StatusLabel}" FontSize="10.5" Foreground="White"/>
+                                                        </Border>
+                                                        <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TopBtnText}" VerticalAlignment="Center"/>
+                                                    </DockPanel>
+                                                    <TextBlock Text="{Binding Detail}" FontSize="11.5" Margin="0,5,0,0"
+                                                               TextWrapping="Wrap" Foreground="{DynamicResource StateDetail}"/>
+                                                    <TextBlock x:Name="fixAdvice" Text="{Binding Advice}" FontSize="11.5" Margin="0,5,0,0"
+                                                               TextWrapping="Wrap" Foreground="#E2A03F" Visibility="Collapsed"/>
+                                                </StackPanel>
+                                            </Border>
+                                            <DataTemplate.Triggers>
+                                                <DataTrigger Binding="{Binding Level}" Value="warn">
+                                                    <Setter TargetName="fixBadge" Property="Background" Value="#E8A22E"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding Level}" Value="bad">
+                                                    <Setter TargetName="fixBadge" Property="Background" Value="#E04F4F"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding HasAdvice}" Value="True">
+                                                    <Setter TargetName="fixAdvice" Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </DataTemplate.Triggers>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
                         </Grid>
                     </Border>
                 </Grid>

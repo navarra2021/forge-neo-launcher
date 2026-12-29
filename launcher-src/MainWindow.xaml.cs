@@ -45,8 +45,6 @@ namespace ForgeNeoLauncher
         //   --forge-ref-a1111-home F:\Stable Diffusion
         //       原先是硬编码，等于强制复用本机 A1111 的模型。整合包发到别人电脑上
         //       会因目录不存在而启动失败，现改为高级选项里的可选开关（默认关）。
-        //   --skip-install
-        //       并非删除，而是改为按部署状态动态添加 —— 见 BuildFinalArgs()。
         private static readonly string[] BaseLaunchArgs = new[]
         {
             "launch.py",
@@ -71,28 +69,8 @@ namespace ForgeNeoLauncher
             if (File.Exists(AppPaths.UvExe))
                 list.Add("--uv");
 
-            // --skip-install：**一票制**，一旦发出，三件事全关：
-            //   ① launch_utils.run_pip() 第一行的 `if args.skip_install: return`（所有在线安装）
-            //   ② install_requirements()（Forge 主依赖）
-            //   ③ run_extensions_installers()（各扩展自己的 install.py）
-            //
-            // ⚠ 这里原先的判据是 `if (AppPaths.HasTorch)` —— **判据兼职，错在这**：
-            //   它只对 ①② 成立（torch 在就不必重装主依赖），对 ③ 完全不成立。
-            //   扩展依赖与 torch 毫无关系，于是结果是「torch 一装好，
-            //   以后装任何扩展都不会再执行它的 install.py」——
-            //   症状是扩展报某个第三方包 ModuleNotFoundError，离原因极远。
-            //
-            // 现在拆成两个独立的问题：
-            //   ① torch 缺失（薄包首装）→ **必须**放开安装，否则缺 torch 直接崩
-            //   ② advOpts.InstallExtDeps（默认开）→ 用户选择要不要顺带补扩展依赖
-            // 任一为真就不发 --skip-install。
-            //
-            // 代价可控：Forge 侧 requirements_met() / is_installed() 会挡住已装好的依赖，
-            // 只有各扩展的 install.py 会真跑一遍 pip（几秒）。
-            if (AppPaths.HasTorch && !advOpts.InstallExtDeps)
-                list.Add("--skip-install");
-
             advOpts.AppendTo(list);
+            if (safeModeOnce) list.Add("--disable-extra-extensions");
             return list;
         }
 
@@ -155,10 +133,8 @@ namespace ForgeNeoLauncher
             // 让「装依赖在干什么」看得见（抵消扩展 install.py 里写死的 pip -q + 全量日志落文件）
             DeployManager.ApplyDependencyVisibilityEnv(psi);
 
-            // 钉版约束（兜底）：把 Forge requirements.txt 里钉死的版本交给 pip / uv，
-            // 使扩展的 install.py 顶不掉它们 —— 否则像 wd14-tagger 的裸 `tensorflow`
-            // 会把 protobuf 顶到 7.x，Forge 就永久起不来了。
-            // 详见 AdvancedOptions.InstallExtDeps 的「踩过的坑（二）」。
+            // 扩展安装与 Forge 的核心依赖安装分别控制，便于首装中断后继续安装。
+            psi.Environment["FORGE_NEO_SKIP_EXTENSION_INSTALLERS"] = advOpts.InstallExtDeps ? "0" : "1";
             DeployManager.ApplyConstraintEnv(psi);
         }
 
@@ -220,6 +196,10 @@ namespace ForgeNeoLauncher
         private string modelFilter = "";
         // 模型管理：是否已扫过一次（决定进页面时要不要自动扫一遍）
         private bool modelScannedOnce = false;
+        // 疑难解答：是否已跑过一次环境体检 / 是否正在体检 / 一次性安全模式标记
+        private bool fixScannedOnce = false;
+        private bool fixScanning = false;
+        private bool safeModeOnce = false;
 
         // PyTorch 环境：是否已探测过（本地命令，不发网络）
         private bool torchProbedOnce = false;
@@ -502,9 +482,10 @@ namespace ForgeNeoLauncher
         /// <summary>
         /// 启动时按部署状态决定落到哪一页。
         ///
-        /// <para>判据来自 <see cref="DeployState.Inspect"/>，三态各有去处：</para>
+        /// <para>按 <see cref="DeployState.Inspect"/> 选择起始页：</para>
         /// <list type="bullet">
-        ///   <item><b>就绪</b> —— 停在主视图（日志页），一键启动就能用</item>
+        ///   <item><b>就绪</b> —— 停在首页</item>
+        ///   <item><b>迁移或环境损坏</b> —— 引导修复路径或备份重建</item>
         ///   <item><b>缺 venv</b> —— 切到一键部署页，侧栏高亮、角标点亮</item>
         ///   <item><b>包不完整</b> —— 也切过去，但那页会直说「部署也救不了，得重解压」</item>
         /// </list>
@@ -541,6 +522,10 @@ namespace ForgeNeoLauncher
                 AddLog("检测到尚未部署（缺虚拟环境）—— 已自动打开【一键部署】页。", WarnBrush);
                 AddLog("点页面上的【开始部署】即可创建，通常几十秒。", InfoBrush);
             }
+            else if (st is DeployStatus.NeedsRelocationRepair or DeployStatus.InvalidVenv)
+            {
+                AddLog(VenvEnvironment.Inspect().Detail + " 请在【一键部署】处理，旧环境会保留。", WarnBrush);
+            }
             else
             {
                 AddLog("⚠ 检测到包内缺少必需文件 —— 已自动打开【一键部署】页，上面列了缺哪些。", ErrorBrush);
@@ -550,6 +535,28 @@ namespace ForgeNeoLauncher
 
         // ================= 一键启动 =================
         private async void Start_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                await StartCoreAsync();
+            }
+            finally
+            {
+                safeModeOnce = false;
+            }
+        }
+
+        private async Task StartCoreAsync()
+        {
+            if (starting || deploying || torchInstalling) return;
+            starting = true;
+            try { await StartCoreOnceAsync(); }
+            finally { starting = false; }
+        }
+
+        private bool starting;
+
+        private async Task StartCoreOnceAsync()
         {
             // ① 自己起的进程还活着 —— 已经在跑了
             if (proc != null && !proc.HasExited)
@@ -629,19 +636,62 @@ namespace ForgeNeoLauncher
             advOpts.EffectivePort = currentPort;
             RefreshPreview();
 
-            if (!File.Exists(PythonPath))
+            // 用户可能已在外部修好解释器，允许显式启动时重新校验。
+            VenvEnvironment.RecordProbeFailure(null);
+            var env = DeployState.Inspect();
+            if (env is DeployStatus.NeedsRelocationRepair or DeployStatus.InvalidVenv or DeployStatus.Broken)
             {
+                OpenDeploymentForRepair(env == DeployStatus.Broken ? "缺少启动所需文件。" : VenvEnvironment.Inspect().Detail);
+                return;
+            }
+            if (env == DeployStatus.NeedsVenv)
+            {
+                // 启动前若需自动首装，先过系统环境预检（路径中文/超长、磁盘不足 15 GB、只读目录）
+                if (!ConfirmDeployPreflight(isRedeploy: false)) return;
+
                 // 薄包首装：venv 还没建。以前这里只打一行「找不到 Python」就退出，
                 // 使用者会以为是包缺文件 —— 其实缺的是这一步。现在真的去建。
                 if (!await DeployAsync()) return;
-
-                // DeployAsync 成功时会自己校验一遍，这里是双保险。
-                // 到这一步还缺就是真异常（磁盘满了 / 杀软隔离了 venv），得说话不能闷着。
-                if (!File.Exists(PythonPath))
+            }
+            else
+            {
+                var (ok, detail) = await VenvEnvironment.ProbeAsync();
+                VenvEnvironment.RecordProbeFailure(ok ? null : detail);
+                if (!ok)
                 {
-                    AddLog($"部署完成后仍未找到 Python：{PythonPath}", ErrorBrush);
-                    AddLog("若是杀软拦截或磁盘写满导致，处理后删掉 venv 目录再点一次【一键启动】。", WarnBrush);
+                    OpenDeploymentForRepair(detail);
                     return;
+                }
+            }
+
+            // 启动前系统轻量预检：提示非阻塞警告，并在检测到 VERSION_UID 冲突时提供一键备份重置
+            var (cfgIssue, startWarnings) = await Task.Run(() => Troubleshooter.CheckStartPreflight(NeoToolDir));
+            foreach (var w in startWarnings)
+            {
+                AddLog($"[启动预检提醒] {w.Name}：{w.Detail}", WarnBrush);
+                if (w.HasAdvice) AddLog($"  建议：{w.Advice}", InfoBrush);
+            }
+            if (cfgIssue != null)
+            {
+                AddLog($"[启动预检异常] {cfgIssue.Detail}", ErrorBrush);
+                var rc = MessageBox.Show(
+                    cfgIssue.Detail + "\n\n" +
+                    "直接启动会导致 Forge 触发版本闸门并立即退出。\n" +
+                    "是否先将 config.json / ui-config.json 备份为 .bak 并重置，再继续启动？\n\n" +
+                    "是 = 备份并重置配置后启动（推荐）\n" +
+                    "否 = 忽略风险继续启动\n" +
+                    "取消 = 中止本次启动",
+                    "WebUI 配置版本冲突", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
+                if (rc == MessageBoxResult.Cancel)
+                {
+                    AddLog("已取消启动，可前往【疑难解答】手动处理。", InfoBrush);
+                    return;
+                }
+                if (rc == MessageBoxResult.Yes)
+                {
+                    var (bkOk, _, bkMsg) = Troubleshooter.BackupAndResetWebUiConfig(NeoToolDir);
+                    AddLog((bkOk ? "WebUI 配置重置：" : "WebUI 配置重置失败：") + bkMsg, bkOk ? SuccessBrush : ErrorBrush);
+                    if (!bkOk) return;
                 }
             }
 
@@ -707,6 +757,14 @@ namespace ForgeNeoLauncher
 
         // ================= 首次部署 =================
 
+        private void OpenDeploymentForRepair(string detail)
+        {
+            AddLog(detail, ErrorBrush);
+            SetMenuActive(MenuDeploy);
+            ShowDeployView();
+            SetDeployStatus(detail, error: true);
+        }
+
         /// <summary>
         /// 部署是否正在进行（防重复点击）。
         ///
@@ -751,7 +809,7 @@ namespace ForgeNeoLauncher
         /// 由它自己的 <c>prepare_environment()</c> 按自己的版本对应关系去装。
         /// 理由见 <see cref="DeployManager"/> 的注释。</para>
         /// </summary>
-        private async Task<bool> DeployAsync()
+        private async Task<bool> DeployAsync(bool rebuild = false, bool repair = false)
         {
             // 重入检查在**置位之前** —— 这里是这把锁唯一的持有者（见 deploying 字段的注释）
             if (deploying)
@@ -771,24 +829,27 @@ namespace ForgeNeoLauncher
             StartBtn.IsEnabled = false;
             try
             {
-                AddLog("========== 首次部署：创建虚拟环境 ==========", InfoBrush);
+                AddLog(repair ? "========== 修复虚拟环境路径 ==========" : "========== 部署：创建虚拟环境 ==========", InfoBrush);
                 AddLog($"包根目录：{AppPaths.Root}（{AppPaths.RootSource}）", InfoBrush);
                 AddLog($"下载源　：{DownloadSource.Title(advOpts.MirrorSource)} —— {DownloadSource.Detail(advOpts.MirrorSource)}", InfoBrush);
-                AddLog("这一步只建 venv，通常几十秒；依赖本体由 Forge 接着自己装。", InfoBrush);
+                if (!repair) AddLog("这一步只建 venv，通常几十秒；依赖本体由 Forge 接着自己装。", InfoBrush);
 
                 // 计时从真正开始干活算起（自动首装那条路径没经过 RunDeployAsync）
                 deployStartAt = DateTime.Now;
                 if (DeployStepList != null) RefreshDeploySteps();
 
-                var (ok, msg) = await DeployManager.CreateVenvAsync(
-                    advOpts.MirrorSource,
-                    s => AddLog(s),
-                    s => SetDeployLive(s));
+                Action<string> log = s => AddLog(s);
+                Action<string> stage = s => SetDeployLive(s);
+                var (ok, msg) = repair ? await VenvEnvironment.RepairRelocationAsync(log)
+                    : rebuild ? await DeployManager.RecreateVenvAsync(advOpts.MirrorSource, log, stage)
+                    : await DeployManager.CreateVenvAsync(advOpts.MirrorSource, log, stage);
 
                 if (!ok)
                 {
                     AddLog("部署失败：" + msg, ErrorBrush);
-                    AddLog("可在【一键部署】或【高级选项 → 服务与网络】里换一个下载源再试一次。", WarnBrush);
+                    if (VenvEnvironment.RestartRequired == null)
+                        AddLog(repair ? "可查看日志排查，或选择备份并重建。"
+                            : "可在【一键部署】或【高级选项 → 服务与网络】里换一个下载源再试一次。", WarnBrush);
                     SetDeployLive(msg);
                     FailDeploy(msg);          // ← 部署页状态行也写出原因，不用去翻日志
                     return false;
@@ -801,8 +862,7 @@ namespace ForgeNeoLauncher
                 if (msg.Contains("创建完成")) deployVenvSeconds = (DateTime.Now - deployStartAt).TotalSeconds;
 
                 AddLog("✅ " + msg, SuccessBrush);
-                AddLog("接下来 Forge 会安装依赖（torch 等，约 4~5 GB，视网速可能几十分钟）。", WarnBrush);
-                AddLog("安装进度会持续输出在下方日志里，请不要关闭启动器。", WarnBrush);
+                if (!repair) AddLog("下次启动时，Forge 会安装缺失的依赖。安装进度可在日志里查看。", InfoBrush);
                 return true;
             }
             finally
@@ -901,7 +961,12 @@ namespace ForgeNeoLauncher
         }
 
         // ================= 生成诊断包 =================
-        private void Diag_Click(object sender, RoutedEventArgs e)
+        private async void Diag_Click(object sender, RoutedEventArgs e)
+        {
+            await ExportDiagnosticsAsync();
+        }
+
+        private async Task ExportDiagnosticsAsync()
         {
             string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
             string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), $"ForgeNeo诊断_{ts}.txt");
@@ -929,12 +994,19 @@ namespace ForgeNeoLauncher
                 header.AppendLine("=================================================");
                 header.AppendLine();
 
-                File.WriteAllText(path, header + Console.Text, Encoding.UTF8);
+                string consoleText = Console.Text;
+                string root = NeoToolDir;
+                string cfgFile = AppPaths.ConfigFile;
+
+                string appendix = await Task.Run(() => Troubleshooter.BuildDiagnosticsAppendix(root, cfgFile));
+                File.WriteAllText(path, header + consoleText + "\r\n" + appendix, Encoding.UTF8);
                 AddLog($"诊断包已导出: {path}", SuccessBrush);
+                if (FixStatusText != null) FixStatusText.Text = "诊断包已导出到桌面";
             }
             catch (Exception ex)
             {
                 AddLog($"导出诊断包失败：{ex.Message}", ErrorBrush);
+                if (FixStatusText != null) FixStatusText.Text = "导出诊断包失败：" + ex.Message;
             }
         }
 
@@ -963,6 +1035,10 @@ namespace ForgeNeoLauncher
                 {
                     ShowAdvancedView();
                 }
+                else if (tag == "疑难解答")
+                {
+                    ShowFixView();
+                }
                 else if (tag == "一键部署")
                 {
                     ShowDeployView();
@@ -988,11 +1064,12 @@ namespace ForgeNeoLauncher
                         {
                             DeployStatus.Ready => "已打开【一键部署】。当前环境已就绪，可在这里重新部署虚拟环境。",
                             DeployStatus.NeedsVenv => "已打开【一键部署】。点【开始部署】创建虚拟环境。",
+                            DeployStatus.NeedsRelocationRepair or DeployStatus.InvalidVenv => VenvEnvironment.Inspect().Detail,
                             _ => "⚠ 包内缺少必需文件，一键部署无法继续 —— 请重新解压整合包。"
                         }, DeployState.Inspect() == DeployStatus.Broken ? WarnBrush : InfoBrush);
                         break;
                     case "高级选项": AddLog("已打开【高级选项】。切换后点【保存并应用】，下次启动生效（当前运行中的实例不受影响）。", InfoBrush); break;
-                    case "疑难解答": AddLog("[提示] 若启动异常，点击顶部【生成诊断包】导出日志。", InfoBrush); break;
+                    case "疑难解答": AddLog("已打开【疑难解答】。可运行环境体检、导出诊断包、备份重置 WebUI 配置或以安全模式启动。", InfoBrush); break;
                     case "版本管理": AddLog("已打开【版本管理】。点右上角【检测内核更新】查看 Forge Neo 内核是否有新版本；插件请去【插件管理】。", InfoBrush); break;
                     case "插件管理": AddLog("已打开【插件管理】。可以在这里安装 / 启用禁用 / 卸载 / 更新插件。", InfoBrush); break;
                     case "模型管理":
@@ -1021,6 +1098,7 @@ namespace ForgeNeoLauncher
             ExtensionView.Visibility = view == ViewExt       ? Visibility.Visible : Visibility.Collapsed;
             ModelView.Visibility     = view == ViewModel     ? Visibility.Visible : Visibility.Collapsed;
             AdvancedView.Visibility  = view == ViewAdvanced  ? Visibility.Visible : Visibility.Collapsed;
+            FixView.Visibility       = view == ViewFix       ? Visibility.Visible : Visibility.Collapsed;
 
             // 顶栏**整条**在首页收起，把顶部那 64px 全让给题图
             // （Grid.Row 0 已改成 Auto，收起后不会留空白）。
@@ -1071,6 +1149,10 @@ namespace ForgeNeoLauncher
                 // 用户进这一页就是想看"我放的模型到底在不在"。
                 _ = RescanModelsAsync();
             }
+            else if (view == ViewFix && !fixScannedOnce)
+            {
+                _ = RefreshFixChecksAsync();
+            }
         }
 
         private const string ViewHome      = "home";
@@ -1079,6 +1161,7 @@ namespace ForgeNeoLauncher
         private const string ViewVersion   = "version";
         private const string ViewExt       = "ext";
         private const string ViewAdvanced  = "advanced";
+        private const string ViewFix       = "fix";
         // ⚠ 与控件名 ModelView 的字母顺序**不同**（照 ViewExt / ExtensionView 的旧例），
         //   读代码时别看错：ViewModel 是"模型这一页"的视图标识。
         private const string ViewModel     = "models";
@@ -1087,6 +1170,7 @@ namespace ForgeNeoLauncher
         private void ShowExtView()      => ShowView(ViewExt);
         private void ShowModelView()    => ShowView(ViewModel);
         private void ShowAdvancedView() => ShowView(ViewAdvanced);
+        private void ShowFixView()      => ShowView(ViewFix);
         private void ShowMainView()     => ShowView(ViewMain);
 
         // =====================================================================
@@ -1160,20 +1244,125 @@ namespace ForgeNeoLauncher
 
                 DeployCheckList.Children.Add(grid);
             }
+
+            // 同步先画纯本地系统预检（零卡顿），随后在后台补全 nvidia-smi 显卡行
+            var quick = Troubleshooter.EvaluateDeployPreflight(NeoToolDir, includeGpu: false);
+            RenderDeploySysCheck(quick.Items);
+            _ = RefreshDeploySysGpuAsync();
         }
 
-        /// <summary>按三态刷新徽章、按钮与说明文字。三态的含义见 <see cref="DeployStatus"/></summary>
+        private async Task RefreshDeploySysGpuAsync()
+        {
+            try
+            {
+                string root = NeoToolDir;
+                var full = await Task.Run(() => Troubleshooter.EvaluateDeployPreflight(root, includeGpu: true));
+                RenderDeploySysCheck(full.Items);
+            }
+            catch { }
+        }
+
+        private void RenderDeploySysCheck(List<FixCheckItem> items)
+        {
+            if (DeploySysCheckList == null) return;
+            DeploySysCheckList.Children.Clear();
+
+            var headBrush = (Brush)FindResource("TopBtnText");
+            var subBrush  = (Brush)FindResource("StateDetail");
+
+            foreach (var c in items)
+            {
+                var grid = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(136) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                bool ok = c.Level == "ok";
+                var icon = new TextBlock
+                {
+                    Text = ok ? "\uE73E" : (c.Level == "warn" ? "\uE7BA" : "\uE711"),
+                    FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                    FontSize = 14,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = ok ? SuccessBrush : (c.Level == "bad" ? ErrorBrush : WarnBrush)
+                };
+                Grid.SetColumn(icon, 0);
+                grid.Children.Add(icon);
+
+                var name = new TextBlock
+                {
+                    Text = c.Name,
+                    FontSize = 12.5,
+                    Foreground = headBrush,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(name, 1);
+                grid.Children.Add(name);
+
+                string text = c.HasAdvice ? $"{c.Detail} —— {c.Advice}" : c.Detail;
+                var detail = new TextBlock
+                {
+                    Text = text,
+                    FontSize = 11.5,
+                    Foreground = c.Level == "bad" ? ErrorBrush : subBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    ToolTip = text
+                };
+                Grid.SetColumn(detail, 2);
+                grid.Children.Add(detail);
+
+                DeploySysCheckList.Children.Add(grid);
+            }
+        }
+
+        /// <summary>
+        /// 部署前系统预检拦截：若路径含中文/超长、磁盘不足 15 GB 或目录不可写，
+        /// 在修改/删除任何文件前明确拦截；非致命提醒（如长路径设置/第三方杀软）只写日志不拦死。
+        /// </summary>
+        private bool ConfirmDeployPreflight(bool isRedeploy)
+        {
+            var pre = Troubleshooter.EvaluateDeployPreflight(NeoToolDir, includeGpu: false);
+            foreach (var w in pre.Warnings)
+                AddLog($"[部署预检提醒] {w.Name}：{w.Detail}", WarnBrush);
+
+            if (pre.CanDeploy) return true;
+
+            var sb = new StringBuilder();
+            AddLog("========== 部署前环境预检：未通过（未改动任何文件） ==========", ErrorBrush);
+            foreach (var b in pre.Blockers)
+            {
+                AddLog($"  [拦截] {b.Name}：{b.Detail}", ErrorBrush);
+                if (b.HasAdvice) AddLog($"         建议：{b.Advice}", WarnBrush);
+                sb.AppendLine($"• {b.Name}：{b.Detail}");
+                if (b.HasAdvice) sb.AppendLine($"  → {b.Advice}");
+            }
+
+            string first = pre.Blockers[0].Name + "：" + pre.Blockers[0].Detail;
+            SetDeployStatus("预检未通过：" + Shorten(first, 56), error: true);
+
+            string lead = isRedeploy
+                ? "没有删除任何文件（现有虚拟环境保持原样）。\n\n"
+                : "部署尚未开始（未创建虚拟环境）。\n\n";
+            MessageBox.Show(
+                lead + "部署前环境预检发现以下阻塞项，请处理后再试：\n\n" + sb.ToString().TrimEnd(),
+                "部署前环境预检未通过", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+
+        /// <summary>按部署状态刷新徽章、按钮与说明文字。</summary>
         private void RefreshDeployUi()
         {
             if (DeployBadge == null) return;
 
-            switch (DeployState.Inspect())
+            var status = DeployState.Inspect();
+            switch (status)
             {
                 case DeployStatus.Ready:
                     DeployBadge.Background = new SolidColorBrush(Color.FromRgb(0x4C, 0xAF, 0x50));
                     DeployBadgeText.Text = "已就绪";
-                    DeployCheckHint.Text = "必需文件全部就位，环境可用。";
-                    DeployBtn.Content = "重新部署环境";
+                    DeployCheckHint.Text = "虚拟环境文件已就位。启动时将校验 Python 并检查依赖。";
+                    DeployBtn.Content = "备份并重建";
                     DeployBtn.IsEnabled = !deploying;
                     DeployGoBtn.Visibility = Visibility.Visible;
                     DeployNextHint.Text = "点【进入一键启动】运行 Forge Neo（会自动切到控制台看输出）。" +
@@ -1192,6 +1381,20 @@ namespace ForgeNeoLauncher
                         "这一段也会显示在上面的进度条上，详细日志在【控制台】。";
                     break;
 
+                case DeployStatus.NeedsRelocationRepair:
+                case DeployStatus.InvalidVenv:
+                    bool canRepair = status == DeployStatus.NeedsRelocationRepair;
+                    DeployBadge.Background = new SolidColorBrush(Color.FromRgb(0xE8, 0xA2, 0x2E));
+                    DeployBadgeText.Text = "待修复";
+                    DeployCheckHint.Text = canRepair ? "检测到整合包已移动，可以修复 Python 路径并保留依赖。"
+                        : "虚拟环境不可用，请查看上方的检查结果。";
+                    DeployBtn.Content = canRepair ? "修复虚拟环境" : "备份并重建";
+                    DeployBtn.IsEnabled = !deploying && VenvEnvironment.RestartRequired == null && (canRepair || AppPaths.CanCreateVenv);
+                    DeployGoBtn.Visibility = Visibility.Collapsed;
+                    DeployNextHint.Text = canRepair ? "修复会校验新位置的解释器，失败时恢复原配置。"
+                        : "备份并重建会保留旧虚拟环境。若缺少随包运行时，请先补齐。";
+                    break;
+
                 default:
                     DeployBadge.Background = new SolidColorBrush(Color.FromRgb(0xE0, 0x4F, 0x4F));
                     DeployBadgeText.Text = "包不完整";
@@ -1201,7 +1404,7 @@ namespace ForgeNeoLauncher
                     DeployGoBtn.Visibility = Visibility.Collapsed;
                     DeployNextHint.Text = "上面标红的就是缺的东西。常见原因：解压中断、" +
                         "杀软把 runtime 目录里的文件隔离了、或者复制时漏了文件。" +
-                        "建议整个目录删掉重解压一次。";
+                        "请解压到新目录，保留原目录中的模型、图片和配置。";
                     break;
             }
 
@@ -1280,68 +1483,44 @@ namespace ForgeNeoLauncher
         /// <summary>「开始部署 / 重新部署」按钮</summary>
         private async void DeployBtn_Click(object sender, RoutedEventArgs e)
         {
-            if (deploying) return;
-
-            // ⚠ 顺序即安全：**先问"能不能重建"，再删**。
-            //   删除不可逆，而"能不能重建"是个只读判断 —— 问晚了就来不及。
-            //   开发目录（有 venv、没 runtime）里点这个按钮，旧代码会先把 4 GB 依赖删掉，
-            //   之后才轮到 CreateVenvAsync 报「找不到随包 uv，请重新解压整合包」——
-            //   用户手里只剩一个空目录和一句"包不完整"。拦截必须发生在这里。
-            if (AppPaths.HasVenv && !AppPaths.CanCreateVenv)
+            if (deploying || starting || torchInstalling) return;
+            if (VenvEnvironment.RestartRequired is string detail)
             {
-                bool uvMissing = !File.Exists(AppPaths.UvExe);
-                bool pyMissing = AppPaths.FindBundledPython() == null;
-                string what = (uvMissing ? "  · " + AppPaths.UvExe + "\n" : "")
-                            + (pyMissing ? "  · " + AppPaths.BundlePyDir + " 下没有 python.exe\n" : "");
-
-                AddLog("========== 重新部署：已中止（没有删除任何文件） ==========", WarnBrush);
-                AddLog("这个目录缺少重建虚拟环境所需的随包运行时，无法重建。", ErrorBrush);
-                AddLog(what.TrimEnd(), ErrorBrush);
-                AddLog("现有虚拟环境保持原样 —— 它仍然可用。", InfoBrush);
-                SetDeployStatus("缺少随包运行时，无法重建（现有环境未改动）", error: true);
-
-                MessageBox.Show(
-                    "没有删除任何文件。\n\n" +
-                    "【重新部署】是先删旧环境、再建新的；而这个目录缺少重建所需的随包运行时，\n" +
-                    "所以本次操作被提前拦下，现有虚拟环境完好无损。\n\n" +
-                    "缺少：\n" + what +
-                    "\n如果你确实要重建（例如换了显卡），有两条路：\n" +
-                    "  · 备齐随包运行时（runtime\\uv\\uv.exe 与 runtime\\python\\…\\python.exe）\n" +
-                    "  · 或解压一份新的整合包，在别的目录里做首次部署\n\n" +
-                    "注意：重建之后 torch 等依赖要重新装（约 4~5 GB）。\n" +
-                    "如果只是想换个 Python 解释器，不必走这一条。",
-                    "无法重新部署（未删除任何文件）", MessageBoxButton.OK, MessageBoxImage.Information);
+                SetDeployStatus(detail, error: true);
+                return;
+            }
+            if (IsOurForgeRunning())
+            {
+                SetDeployStatus("请先停止 Forge Neo，再修复或重建虚拟环境。", error: true);
                 return;
             }
 
-            // 重新部署要先清掉现有 venv —— 这是删除操作，必须让用户明确知道删的是什么
-            if (AppPaths.HasVenv)
+            var status = DeployState.Inspect();
+            if (status == DeployStatus.Broken) return;
+            if (status == DeployStatus.NeedsRelocationRepair && await RunDeployAsync(repair: true)) return;
+            bool rebuild = status is DeployStatus.Ready or DeployStatus.InvalidVenv or DeployStatus.NeedsRelocationRepair;
+            if (!AppPaths.CanCreateVenv)
             {
+                SetDeployStatus("缺少随包运行时，无法重建（现有环境未改动）", error: true);
+                return;
+            }
+            if (!ConfirmDeployPreflight(isRedeploy: rebuild)) return;
+            if (rebuild)
+            {
+                string intro = status == DeployStatus.NeedsRelocationRepair ? "路径修复失败。\n\n" : "";
                 var r = MessageBox.Show(
-                    "将删除现有的虚拟环境并重新创建：\n\n" + AppPaths.VenvDir + "\n\n" +
-                    "影响范围：\n" +
-                    "  · 只删 venv 目录（里面是 Python 环境和已装的依赖）\n" +
-                    "  · 不影响源码、模型、输出图片、启动器配置\n" +
-                    "  · 重建后需要重新安装依赖（torch 等约 4~5 GB）\n\n" +
-                    "确定要重新部署吗？",
-                    "重新部署环境", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    intro + "将现有 venv 移至 runtime\\venv-backups，再创建新环境。\n" +
+                    "旧环境会占用原有空间；新环境需要重新安装依赖（约 4~5 GB）。\n" +
+                    "创建失败时会尝试恢复旧环境。模型、图片和配置保持原样。\n\n确定继续？",
+                    "备份并重建虚拟环境", MessageBoxButton.YesNo, MessageBoxImage.Warning);
                 if (r != MessageBoxResult.Yes) return;
-
-                AddLog("========== 重新部署：清理旧虚拟环境 ==========", WarnBrush);
-                if (!DeleteVenv())
-                {
-                    AddLog("删除失败 —— 通常是有进程正占用它。请先停止 Forge Neo，或关闭后重试。", ErrorBrush);
-                    SetDeployStatus("删除旧环境失败，请先停止服务", error: true);
-                    return;
-                }
-                AddLog($"已删除：{AppPaths.VenvDir}", InfoBrush);
             }
 
-            await RunDeployAsync();
+            await RunDeployAsync(rebuild: rebuild);
         }
 
         /// <summary>真正执行部署。与「一键启动」里的自动首装走同一条路径，避免两套逻辑分叉</summary>
-        private async Task<bool> RunDeployAsync()
+        private async Task<bool> RunDeployAsync(bool rebuild = false, bool repair = false)
         {
             if (deploying) return false;
 
@@ -1352,7 +1531,7 @@ namespace ForgeNeoLauncher
             //   IsEnabled=false 之后同一次连点不会产生第二个事件。
             DeployBtn.IsEnabled = false;
             DeployGoBtn.Visibility = Visibility.Collapsed;
-            SetDeployStatus("正在创建虚拟环境 ...", error: false);
+            SetDeployStatus(repair ? "正在修复虚拟环境 ..." : "正在创建虚拟环境 ...", error: false);
 
             // 重新开一轮：把上一轮的残留（计时 / 百分比 / 最近动作 / 失败原因）清掉
             deployStartAt = DateTime.Now;
@@ -1364,7 +1543,7 @@ namespace ForgeNeoLauncher
 
             try
             {
-                bool ok = await DeployAsync();
+                bool ok = await DeployAsync(rebuild, repair);
 
                 if (ok)
                     SetDeployStatus(deployVenvSeconds > 0
@@ -1752,34 +1931,6 @@ namespace ForgeNeoLauncher
         private void StopDeployTick()
         {
             if (deployTick != null && deployTick.IsEnabled) deployTick.Stop();
-        }
-
-        /// <summary>
-        /// 删除 venv 目录。范围严格限制在 <see cref="AppPaths.VenvDir"/> 这一个目录内，
-        /// 不做任何通配或上级目录操作 —— 这个目录就在包根下，删错了就是删用户的安装。
-        /// </summary>
-        private bool DeleteVenv()
-        {
-            try
-            {
-                if (!Directory.Exists(AppPaths.VenvDir)) return true;
-
-                // 保险丝：路径必须真的以 venv 结尾，避免任何拼接失误导致误删包根
-                var full = Path.GetFullPath(AppPaths.VenvDir).TrimEnd('\\', '/');
-                if (!string.Equals(Path.GetFileName(full), "venv", StringComparison.OrdinalIgnoreCase))
-                {
-                    AddLog($"⚠ 安全检查未通过，拒绝删除：{full}", ErrorBrush);
-                    return false;
-                }
-
-                Directory.Delete(full, recursive: true);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                AddLog("删除 venv 失败：" + ex.Message, ErrorBrush);
-                return false;
-            }
         }
 
         /// <summary>
@@ -2618,6 +2769,147 @@ namespace ForgeNeoLauncher
         private void ModelOpenRoot_Click(object sender, RoutedEventArgs e)
             => OpenFolder(AppPaths.ModelsDir);
 
+        // ================= 疑难解答（v0.41 从空占位升级成实体排障页）=================
+
+        private async Task RefreshFixChecksAsync()
+        {
+            if (fixScanning) return;
+            fixScanning = true;
+            if (BtnFixRefresh != null) BtnFixRefresh.IsEnabled = false;
+            if (FixStatusText != null) FixStatusText.Text = "正在体检 ...";
+
+            try
+            {
+                string root = NeoToolDir;
+                var items = await Task.Run(() => Troubleshooter.RunChecks(root, includeGpu: true));
+                fixScannedOnce = true;
+
+                if (FixCheckList != null) FixCheckList.ItemsSource = items;
+
+                int warnCount = items.Count(i => i.Level == "warn");
+                int badCount = items.Count(i => i.Level == "bad");
+                if (FixStatusText != null)
+                {
+                    FixStatusText.Text = badCount > 0
+                        ? $"发现 {badCount} 项异常" + (warnCount > 0 ? $"、{warnCount} 项注意" : "")
+                        : (warnCount > 0 ? $"{warnCount} 项需要注意（{DateTime.Now:HH:mm:ss}）" : $"全部正常（{DateTime.Now:HH:mm:ss}）");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (FixStatusText != null) FixStatusText.Text = "体检失败：" + ex.Message;
+                AddLog("疑难解答体检失败：" + ex.Message, ErrorBrush);
+            }
+            finally
+            {
+                fixScanning = false;
+                if (BtnFixRefresh != null) BtnFixRefresh.IsEnabled = true;
+            }
+        }
+
+        private async void FixRefresh_Click(object sender, RoutedEventArgs e)
+            => await RefreshFixChecksAsync();
+
+        private async void FixDiag_Click(object sender, RoutedEventArgs e)
+        {
+            if (BtnFixDiag != null) BtnFixDiag.IsEnabled = false;
+            try { await ExportDiagnosticsAsync(); }
+            finally { if (BtnFixDiag != null) BtnFixDiag.IsEnabled = true; }
+        }
+
+        private async void FixSafeStart_Click(object sender, RoutedEventArgs e)
+        {
+            if (proc != null && !proc.HasExited)
+            {
+                AddLog("服务已在运行中，请先停止服务再使用安全模式启动。", WarnBrush);
+                MessageBox.Show("Forge Neo 正在运行中，请先停止服务后再使用安全模式启动。",
+                    "服务运行中", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            GotoConsole();
+            AddLog("将以【安全模式】启动（本次追加 --disable-extra-extensions，禁用第三方扩展）。", WarnBrush);
+            safeModeOnce = true;
+            try
+            {
+                await StartCoreAsync();
+            }
+            finally
+            {
+                safeModeOnce = false;
+            }
+        }
+
+        private async void FixResetWebUiConfig_Click(object sender, RoutedEventArgs e)
+        {
+            if (IsOurForgeRunning())
+            {
+                MessageBox.Show("Forge Neo 正在运行中，请先停止服务再重置 WebUI 配置。",
+                    "服务运行中", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var rs = MessageBox.Show(
+                "将把包根目录下的 config.json 与 ui-config.json 重命名为 .bak 备份文件：\n\n" +
+                $"目录：{NeoToolDir}\n\n" +
+                "• 用于解决 Forge 升级后 VERSION_UID 冲突或 WebUI 界面设置异常\n" +
+                "• 原文件会保留为 .bak 备份，不会硬删除\n" +
+                "• 模型、扩展、输出图片和启动器高级选项均不受影响\n\n" +
+                "确定继续吗？",
+                "备份并重置 WebUI 配置", MessageBoxButton.OKCancel, MessageBoxImage.Question);
+            if (rs != MessageBoxResult.OK) return;
+
+            var (ok, count, msg) = Troubleshooter.BackupAndResetWebUiConfig(NeoToolDir);
+            AddLog((ok ? "WebUI 配置重置：" : "WebUI 配置重置失败：") + msg, ok ? SuccessBrush : ErrorBrush);
+            if (FixStatusText != null) FixStatusText.Text = msg;
+            if (!ok)
+                MessageBox.Show(msg, "重置失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            else if (count == 0)
+                MessageBox.Show(msg, "无需重置", MessageBoxButton.OK, MessageBoxImage.Information);
+
+            await RefreshFixChecksAsync();
+        }
+
+        private void FixOpenLogs_Click(object sender, RoutedEventArgs e)
+            => OpenFolder(AppPaths.LogsDir);
+
+        private void FixOpenCrash_Click(object sender, RoutedEventArgs e)
+        {
+            string path = Path.Combine(NeoToolDir, "launcher-crash.log");
+            if (!File.Exists(path))
+            {
+                if (FixStatusText != null) FixStatusText.Text = "当前没有崩溃日志记录（launcher-crash.log 不存在）";
+                MessageBox.Show("当前没有启动器崩溃记录（launcher-crash.log 不存在）。",
+                    "查看崩溃日志", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                AddLog("打开崩溃日志失败：" + ex.Message, ErrorBrush);
+                MessageBox.Show("打开崩溃日志失败：" + ex.Message, "打开失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private async void FixClearTmp_Click(object sender, RoutedEventArgs e)
+        {
+            if (IsOurForgeRunning())
+            {
+                MessageBox.Show("Forge Neo 正在运行中，请先停止服务再清理 tmp 缓存。",
+                    "服务运行中", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var (ok, _, msg) = Troubleshooter.ClearTmpDir(AppPaths.TmpDir);
+            AddLog((ok ? "tmp 缓存清理：" : "tmp 缓存清理失败：") + msg, ok ? SuccessBrush : ErrorBrush);
+            if (FixStatusText != null) FixStatusText.Text = msg;
+            await RefreshFixChecksAsync();
+        }
+
         // ================= 端口与进程归属 =================
         // 端口探测统一走 PortGuard（纯函数、可单独跑测试）。
         // 这里只放"本启动器自己记着的 PID"这类**有状态**的事。
@@ -3188,6 +3480,11 @@ namespace ForgeNeoLauncher
                 if (lastChildError.Length == 0 || !t.Contains("Traceback"))
                     lastChildError = t;
             }
+            else if (t.Contains("The recent WebUI update includes breaking changes") ||
+                     t.Contains("delete both the config.json and ui-config.json"))
+            {
+                lastChildError = "config.json 的 VERSION_UID 与当前内核不匹配，请到【疑难解答】备份并重置 WebUI 配置";
+            }
 
             // 作业期的信号（只在服务就绪后才认；启动期那一轮的模型加载归 BeginMainBusy 管）
             if (mainSettled) NoteModelLoadLine(t);
@@ -3472,9 +3769,10 @@ namespace ForgeNeoLauncher
 
             string env = DeployState.Inspect() switch
             {
-                DeployStatus.Ready when AppPaths.HasTorch => "环境已就绪（依赖已安装）",
+                DeployStatus.Ready when AppPaths.HasTorch => "虚拟环境已就绪（启动时检查依赖）",
                 DeployStatus.Ready => "环境已就绪（依赖待首次启动时安装）",
                 DeployStatus.NeedsVenv => "尚未部署（缺虚拟环境）",
+                DeployStatus.NeedsRelocationRepair or DeployStatus.InvalidVenv => "虚拟环境待修复",
                 _ => "包不完整（缺必需文件）"
             };
 
@@ -3603,6 +3901,7 @@ namespace ForgeNeoLauncher
             advOpts.GradioAuth = loaded.GradioAuth;
             advOpts.Port = loaded.Port;
             advOpts.AutoSwitchPort = loaded.AutoSwitchPort;
+            advOpts.InstallExtDeps = loaded.InstallExtDeps;
             advOpts.MirrorSource = loaded.MirrorSource;
             advOpts.UseA1111Home = loaded.UseA1111Home;
             advOpts.A1111Home = loaded.A1111Home;
@@ -3813,7 +4112,7 @@ namespace ForgeNeoLauncher
             // 收成 int 的话，"删光了准备重打"的中间态会被静默变成 0，界面与实际就对不上了。
             advOpts.Port = PortBox?.Text ?? "";
             advOpts.AutoSwitchPort = SwAutoSwitchPort == null || SwAutoSwitchPort.IsChecked == true;
-            // 它不进 AppendTo —— 由 BuildFinalArgs() 裁决发不发 --skip-install
+            // 由 ApplyChildEnv 单独控制扩展安装脚本。
             advOpts.InstallExtDeps = SwInstallExtDeps == null || SwInstallExtDeps.IsChecked == true;
             advOpts.MirrorSource = (SourceBox?.SelectedItem as SourceOption)?.Id
                                    ?? ForgeNeoLauncher.DownloadSource.Cn;
@@ -4192,7 +4491,12 @@ namespace ForgeNeoLauncher
         // ================= PyTorch 安装 =================
         private async void TorchInstall_Click(object sender, RoutedEventArgs e)
         {
-            if (torchInstalling) return;
+            if (torchInstalling || deploying || starting) return;
+            if (!AppPaths.HasVenv)
+            {
+                OpenDeploymentForRepair(VenvEnvironment.Inspect().Detail);
+                return;
+            }
 
             var build = TorchBuildBox.SelectedItem as TorchBuild;
             if (build == null) return;
@@ -4275,6 +4579,12 @@ namespace ForgeNeoLauncher
         // ================= 关闭确认 =================
         private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
         {
+            if (deploying)
+            {
+                e.Cancel = true;
+                MessageBox.Show("正在处理虚拟环境，请等操作结束后再关闭启动器。", "部署进行中");
+                return;
+            }
             // 同 svcRunning：判据不含端口，否则别人占着端口时会平白多问一次"是否停止服务"
             bool running = IsOurForgeRunning();
             if (running)
